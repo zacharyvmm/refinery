@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2026 The Refinery Authors
+#
+# SPDX-License-Identifier: EPL-2.0
+
+# Publishes the jars of a fork as a GitHub release, since build.yml only publishes the Maven repository of
+# graphs4value/refinery. Each build of main gets its own version, <next release>-fork.<commit date>.<commit>, and its
+# own release, maven-<version>, with each jar as an asset and the whole Maven repository (with the POMs that say what
+# each jar needs) as maven-repository.zip. A client can pin a jar by its URL and hash (e.g. pyfinery).
+name: Fork jars
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+concurrency:
+  group: fork-jars-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  jars:
+    name: Build and release the jars
+    if: ${{ github.repository != 'graphs4value/refinery' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: 25
+          distribution: temurin
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Fetch upstream release tags
+        run: git fetch --no-tags https://github.com/graphs4value/refinery.git '+refs/tags/v*:refs/tags/v*'
+      - name: Cache Gradle packages
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+          key: fork-jars-gradle-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/libs.versions.toml', 'gradle/pluginLibs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Choose the version
+        id: version
+        run: |
+          next="$(sed -n 's/^version=\(.*\)-SNAPSHOT$/\1/p' gradle.properties)"
+          if [[ -z "$next" ]]; then
+            echo "gradle.properties has no SNAPSHOT version" >&2
+            exit 1
+          fi
+          date="$(git show -s --format=%cd --date=format:%Y%m%d HEAD)"
+          echo "version=${next}-fork.${date}.$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build the Maven repository
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./gradlew mavenRepository "-Pversion=$VERSION" -Pci --info --stacktrace --max-workers 4 --no-daemon
+      - name: Collect the release assets
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p build/release
+          (cd build/repo && zip -qr ../release/maven-repository.zip .)
+          # The jars themselves: not their sources or Javadoc, which the zip still holds.
+          find build/repo/tools/refinery -name "*-$VERSION.jar" -exec cp {} build/release/ \;
+          ls -l build/release
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="maven-$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released: a release is never replaced, so that pinned hashes stay valid."
+            exit 0
+          fi
+          gh release create "$tag" build/release/* \
+            --target "$GITHUB_SHA" \
+            --title "Jars $VERSION" \
+            --latest=false \
+            --notes "The jars of ${GITHUB_SHA}, version \`$VERSION\` (group \`tools.refinery\`), with the Maven repository they were published to as \`maven-repository.zip\`."
