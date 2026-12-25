@@ -2,10 +2,7 @@
 #
 # SPDX-License-Identifier: EPL-2.0
 
-# Publishes the jars of a fork as a GitHub release, since build.yml only publishes the Maven repository of
-# graphs4value/refinery. Each build of main gets its own version, <next release>-fork.<commit date>.<commit>, and its
-# own release, maven-<version>, with each jar as an asset and the whole Maven repository (with the POMs that say what
-# each jar needs) as maven-repository.zip. A client can pin a jar by its URL and hash (e.g. pyfinery).
+# build.yml publishes the Maven repository only for graphs4value/refinery.
 name: Fork jars
 on:
   push:
@@ -40,42 +37,65 @@ jobs:
           path: |
             ~/.gradle/caches
           key: fork-jars-gradle-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/libs.versions.toml', 'gradle/pluginLibs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
-      - name: Choose the version
+      - name: Derive the version from the release line and commit
         id: version
         run: |
-          next="$(sed -n 's/^version=\(.*\)-SNAPSHOT$/\1/p' gradle.properties)"
-          if [[ -z "$next" ]]; then
+          release_line="$(sed -n 's/^version=\(.*\)-SNAPSHOT$/\1/p' gradle.properties)"
+          if [[ -z "$release_line" ]]; then
             echo "gradle.properties has no SNAPSHOT version" >&2
             exit 1
           fi
-          date="$(git show -s --format=%cd --date=format:%Y%m%d HEAD)"
-          echo "version=${next}-fork.${date}.$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+          commit_date="$(git show -s --format=%cd --date=format:%Y%m%d HEAD)"
+          revision="$(git rev-parse --short=8 HEAD)"
+          echo "version=$release_line-fork.$commit_date.$revision" >> "$GITHUB_OUTPUT"
       - name: Build the Maven repository
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           ./gradlew mavenRepository "-Pversion=$VERSION" -Pci --info --stacktrace --max-workers 4 --no-daemon
-      - name: Collect the release assets
+      - name: Stage the Maven repository and runtime jars
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          mkdir -p build/release
-          (cd build/repo && zip -qr ../release/maven-repository.zip .)
-          # The jars themselves: not their sources or Javadoc, which the zip still holds.
-          find build/repo/tools/refinery -name "*-$VERSION.jar" -exec cp {} build/release/ \;
-          ls -l build/release
-      - name: Release
+          mkdir build/release
+          (cd build/repo && zip -qr -MM ../release/maven-repository.zip .)
+          cp build/repo/tools/refinery/*/"$VERSION"/*-"$VERSION".jar build/release/
+      - name: Check the jars against the Maven repository
+        working-directory: build/release
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Pyfinery resolves these two modules and their dependencies from the ZIP.
+          for module in refinery-generator-core refinery-store-query-interpreter; do
+            if [[ ! -s "$module-$VERSION.jar" ]]; then
+              echo "Missing required jar $module-$VERSION.jar" >&2
+              exit 1
+            fi
+          done
+
+          # Pyfinery hashes the archived jars but downloads each one by its release URL.
+          unzip -tqq maven-repository.zip
+          for jar in *-"$VERSION".jar; do
+            module=${jar%"-$VERSION.jar"}
+            directory="tools/refinery/$module/$VERSION"
+            unzip -tqq "$jar"
+            unzip -tqq maven-repository.zip "$directory/$module-$VERSION.pom"
+            unzip -p maven-repository.zip "$directory/$jar" | cmp - "$jar"
+          done
+          sha256sum -- *.jar maven-repository.zip
+      - name: Publish a new release without replacing pinned assets
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           tag="maven-$VERSION"
           if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag is already released: a release is never replaced, so that pinned hashes stay valid."
+            echo "Keeping the existing release $tag and its pinned hashes."
             exit 0
           fi
           gh release create "$tag" build/release/* \
             --target "$GITHUB_SHA" \
             --title "Jars $VERSION" \
             --latest=false \
-            --notes "The jars of ${GITHUB_SHA}, version \`$VERSION\` (group \`tools.refinery\`), with the Maven repository they were published to as \`maven-repository.zip\`."
+            --notes "Refinery \`$VERSION\` from ${GITHUB_SHA}. Download the \`tools.refinery\` jars individually or use \`maven-repository.zip\` for dependency resolution."
